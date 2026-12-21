@@ -5,6 +5,9 @@ and the previous seasons, then keeps every match that involves at least one team
 in this season's Premier League. Promoted teams' previous seasons come from the
 Championship, so that league is fetched too unless --pl-only is given.
 
+football-data.co.uk posts results a few days after they happen, so this season's
+latest Premier League results are filled in from fixturedownload.com (without xG).
+
 Output is one row per match: date, home, away, score (plus league, season and
 xG where the source provides it).
 
@@ -27,6 +30,9 @@ from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime
 
 BASE_URL = "https://football-data.co.uk/mmz4281/{season}/{division}.csv"
+# football-data.co.uk publishes results a few days late; fixturedownload.com is quicker.
+LATEST_URL = "https://fixturedownload.com/download/epl-{start_year}-GMTStandardTime.csv"
+LATEST_NAME_MAP = {"Man Utd": "Man United", "Spurs": "Tottenham"}
 PREMIER_LEAGUE = "E0"
 CHAMPIONSHIP = "E1"
 LEAGUE_NAMES = {PREMIER_LEAGUE: "Premier League", CHAMPIONSHIP: "Championship"}
@@ -117,6 +123,45 @@ def parse_rows(rows: list[dict[str, str]], division: str, start_year: int) -> li
     return matches
 
 
+def latest_results(start_year: int, known: list[Match]) -> list[Match]:
+    """This season's Premier League results from fixturedownload.com that `known` lacks.
+
+    These rows have no xG.
+    """
+    url = LATEST_URL.format(start_year=start_year)
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (matches.py)"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        rows = list(csv.DictReader(io.StringIO(response.read().decode("utf-8-sig"))))
+
+    teams = {m.home for m in known} | {m.away for m in known}
+    have = {(m.home, m.away) for m in known}  # each pairing happens once a season
+    extra = []
+    for row in rows:
+        result = (row.get("Result") or "").replace(" ", "")
+        if "-" not in result:
+            continue  # not played yet
+        home = LATEST_NAME_MAP.get(row["Home Team"], row["Home Team"])
+        away = LATEST_NAME_MAP.get(row["Away Team"], row["Away Team"])
+        unknown = {home, away} - teams
+        if unknown:
+            raise SystemExit(f"fixturedownload.com team name(s) {unknown} not recognised: add them to LATEST_NAME_MAP")
+        if (home, away) in have:
+            continue
+        hg, ag = result.split("-")
+        extra.append(
+            Match(
+                date=datetime.strptime(row["Date"], "%d/%m/%Y %H:%M").date(),
+                home=home,
+                away=away,
+                home_goals=int(hg),
+                away_goals=int(ag),
+                league=LEAGUE_NAMES[PREMIER_LEAGUE],
+                season=season_label(start_year),
+            )
+        )
+    return extra
+
+
 def load_matches(seasons: int, include_championship: bool) -> tuple[list[Match], set[str]]:
     current = current_season_start()
     divisions = [PREMIER_LEAGUE] + ([CHAMPIONSHIP] if include_championship else [])
@@ -125,6 +170,12 @@ def load_matches(seasons: int, include_championship: bool) -> tuple[list[Match],
     if not current_pl:
         raise SystemExit(f"No Premier League results found yet for {season_label(current)}.")
     teams = {m.home for m in current_pl} | {m.away for m in current_pl}
+
+    print(f"Fetching latest {season_label(current)} results from fixturedownload.com...", file=sys.stderr)
+    extra = latest_results(current, current_pl)
+    for m in extra:
+        print(f"  added {m.date} {m.home} {m.score} {m.away}", file=sys.stderr)
+    current_pl += extra
 
     all_matches = list(current_pl)
     for start_year in range(current - seasons + 1, current + 1):
@@ -157,8 +208,8 @@ def main() -> None:
     parser.add_argument("--out", default="matches.csv", help="output CSV path (default matches.csv)")
     args = parser.parse_args()
 
-    dirname = os.path.dirname(args.out)    
-    if not os.path.isdir(dirname):
+    dirname = os.path.dirname(args.out)
+    if dirname:
         os.makedirs(dirname, exist_ok=True)
 
     matches, teams = load_matches(args.seasons, include_championship=not args.pl_only)
